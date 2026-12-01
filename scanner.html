@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#11162b">
+  <title>Pemindai QR — Portal Registrasi</title>
+  <style>
+    :root{font-family:Arial,Helvetica,sans-serif;color:#11162b;background:#f4f7fb;--navy:#11162b;--teal:#00877f;--line:#dce3ee;--muted:#64748b}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;padding:18px;display:flex;justify-content:center;align-items:flex-start}
+    main{width:min(100%,720px);background:#fff;border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 8px 28px #0f172a12}
+    h1{font-size:23px;margin:0 0 8px}.muted{color:var(--muted);font-size:14px;line-height:1.55}
+    .notice{padding:12px 14px;border-radius:9px;background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe;margin:14px 0;font-size:14px;line-height:1.5}
+    .notice.success{background:#ecfdf5;color:#065f46;border-color:#a7f3d0}.notice.error{background:#fef2f2;color:#991b1b;border-color:#fecaca}
+    .actions{display:flex;gap:9px;flex-wrap:wrap;margin:14px 0}button{border:0;border-radius:9px;padding:12px 16px;font-size:15px;font-weight:700;cursor:pointer;background:var(--navy);color:#fff}button.secondary{background:#fff;color:var(--navy);border:1px solid var(--line)}button:disabled{opacity:.55;cursor:not-allowed}
+    #qr-reader{width:100%;max-width:600px;margin:14px auto;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0f172a;min-height:150px}
+    #qr-reader video{object-fit:cover}label{display:block;font-weight:700;font-size:14px;margin:14px 0 7px}textarea{width:100%;min-height:100px;padding:11px;border:1px solid #cbd5e1;border-radius:9px;font:14px/1.5 monospace;resize:vertical}
+    .small{font-size:12px;color:var(--muted);line-height:1.5}.hidden{display:none!important}
+    @media(max-width:520px){body{padding:8px}main{padding:16px;border-radius:12px}h1{font-size:20px}button{flex:1 1 45%}}
+  </style>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+<main>
+  <h1>Pemindai QR — Portal Registrasi</h1>
+  <p class="muted">Halaman kamera terpisah dari Google Apps Script. Izinkan akses kamera ketika browser memintanya, lalu arahkan QR pendaftaran ke kotak pemindaian.</p>
+  <div id="connectionStatus" class="notice">Memeriksa koneksi ke Portal...</div>
+  <div id="cameraStatus" class="notice">Kamera belum dijalankan.</div>
+  <div id="qr-reader"></div>
+  <div class="actions">
+    <button id="startButton" type="button">Mulai Kamera</button>
+    <button id="stopButton" type="button" class="secondary" disabled>Matikan Kamera</button>
+  </div>
+  <label for="decodedText">Hasil QR</label>
+  <textarea id="decodedText" readonly placeholder="Hasil QR akan muncul di sini..."></textarea>
+  <div class="actions">
+    <button id="copyButton" type="button" class="secondary" disabled>Salin Hasil QR</button>
+    <button id="sendAgainButton" type="button" class="secondary" disabled>Kirim Ulang ke Portal</button>
+  </div>
+  <p class="small">Privasi: isi QR diproses di browser ini dan dikirim langsung ke tab Portal melalui postMessage. Halaman pemindai tidak mengirim isi QR ke server hosting. Bila pengiriman otomatis tidak berhasil, gunakan tombol salin lalu tempel ke kolom input manual di Portal.</p>
+</main>
+<script>
+(() => {
+  'use strict';
+  const byId=id=>document.getElementById(id);
+  const hash=new URLSearchParams(location.hash.replace(/^#/,'').replace(/^\?/,'').replace(/\?/g,''));
+  const session=hash.get('session')||'';
+  const returnOrigin=hash.get('returnOrigin')||'';
+  let scanner=null, scanning=false, processing=false, lastPayload='';
+
+  function setNotice(id,message,kind){
+    const el=byId(id);el.textContent=message;el.className='notice'+(kind?' '+kind:'');
+  }
+  function validReturnOrigin(value){
+    try{
+      const u=new URL(value);
+      return u.protocol==='https:' && (u.hostname==='script.google.com'||u.hostname.endsWith('.googleusercontent.com')) && u.origin===value;
+    }catch(e){return false;}
+  }
+  function checkConnection(){
+    if(!session || !/^[a-f0-9]{48}$/.test(session) || !validReturnOrigin(returnOrigin)){
+      setNotice('connectionStatus','Halaman dibuka tanpa sesi Portal yang valid. Pemindaian tetap dapat digunakan, tetapi hasil perlu disalin dan ditempel secara manual.','error');
+      return false;
+    }
+    setNotice('connectionStatus','Sesi Portal terdeteksi. Hasil QR akan dikirim otomatis setelah terbaca.','success');
+    return true;
+  }
+  function scannerConfig(){
+    return {fps:10,qrbox:{width:250,height:250},aspectRatio:1.0,rememberLastUsedCamera:true};
+  }
+  async function stopCamera(){
+    if(scanner){
+      try{if(scanner.isScanning)await scanner.stop();}catch(e){}
+      try{await scanner.clear();}catch(e){}
+      scanner=null;
+    }
+    scanning=false;byId('startButton').disabled=false;byId('stopButton').disabled=true;
+  }
+  async function startWith(config){
+    scanner=new Html5Qrcode('qr-reader',{verbose:false});
+    await scanner.start(config,scannerConfig(),handleDecoded,()=>{});
+    scanning=true;byId('startButton').disabled=true;byId('stopButton').disabled=false;
+  }
+  async function startCamera(){
+    if(scanning||processing)return;
+    if(!window.isSecureContext){setNotice('cameraStatus','Kamera memerlukan halaman HTTPS. Periksa alamat hosting pemindai.','error');return;}
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){setNotice('cameraStatus','Browser tidak menyediakan akses kamera. Perbarui browser atau gunakan input manual pada Portal.','error');return;}
+    if(!window.Html5Qrcode){setNotice('cameraStatus','Pustaka pemindai gagal dimuat dari CDN. Periksa koneksi internet atau gunakan input manual pada Portal.','error');return;}
+    byId('startButton').disabled=true;setNotice('cameraStatus','Meminta akses kamera... pilih Izinkan pada permintaan browser.','');
+    try{
+      try{
+        await startWith({facingMode:'environment'});
+      }catch(firstError){
+        await stopCamera();
+        const cameras=await Html5Qrcode.getCameras();
+        if(!cameras||!cameras.length)throw firstError;
+        const preferred=cameras.find(c=>/back|rear|environment/i.test(c.label))||cameras[0];
+        await startWith(preferred.id);
+      }
+      setNotice('cameraStatus','Kamera aktif. Arahkan QR ke dalam bingkai sampai terbaca.','success');
+    }catch(e){
+      await stopCamera();
+      let detail=e&&e.message?e.message:String(e||'');
+      if(/NotAllowedError|Permission denied|Permission dismissed|denied/i.test(detail))detail='Izin kamera ditolak atau diblokir. Aktifkan izin Camera untuk situs hosting pemindai pada pengaturan situs browser.';
+      setNotice('cameraStatus','Kamera tidak dapat dibuka: '+detail+' Anda tetap dapat menyalin hasil bila kamera berhasil dibuka atau memasukkan ID secara manual di Portal.','error');
+    }
+  }
+  async function handleDecoded(decoded){
+    if(processing)return;
+    processing=true;lastPayload=String(decoded||'');byId('decodedText').value=lastPayload;
+    byId('copyButton').disabled=!lastPayload;byId('sendAgainButton').disabled=!lastPayload;
+    await stopCamera();
+    deliverToPortal();
+  }
+  function deliverToPortal(){
+    if(!lastPayload){setNotice('cameraStatus','Belum ada hasil QR untuk dikirim.','error');return;}
+    if(!session || !validReturnOrigin(returnOrigin) || !window.opener || window.opener.closed){
+      setNotice('cameraStatus','QR berhasil dibaca, tetapi tab Portal tidak terhubung. Klik Salin Hasil QR, lalu tempel ke kolom input manual Portal.','error');
+      return;
+    }
+    try{
+      window.opener.postMessage({type:'PORTAL_QR_SCAN_RESULT',session:session,payload:lastPayload},returnOrigin);
+      setNotice('cameraStatus','Hasil QR telah dikirim ke Portal. Tab pemindai akan ditutup otomatis.','success');
+      byId('sendAgainButton').disabled=true;
+      setTimeout(()=>{try{window.close();}catch(e){}},900);
+    }catch(e){
+      setNotice('cameraStatus','Pengiriman otomatis gagal. Klik Salin Hasil QR dan tempel secara manual ke Portal.','error');
+    }
+  }
+  async function copyResult(){
+    if(!lastPayload)return;
+    try{
+      await navigator.clipboard.writeText(lastPayload);
+      setNotice('cameraStatus','Hasil QR berhasil disalin. Kembali ke Portal dan tempel pada kolom input.','success');
+    }catch(e){
+      byId('decodedText').focus();byId('decodedText').select();
+      setNotice('cameraStatus','Clipboard tidak diizinkan. Hasil QR sudah dipilih; gunakan Salin atau Copy dari browser.','error');
+    }
+  }
+  byId('startButton').addEventListener('click',startCamera);
+  byId('stopButton').addEventListener('click',async()=>{await stopCamera();setNotice('cameraStatus','Kamera dimatikan.','');});
+  byId('copyButton').addEventListener('click',copyResult);
+  byId('sendAgainButton').addEventListener('click',deliverToPortal);
+  checkConnection();
+})();
+</script>
+</body>
+</html>
